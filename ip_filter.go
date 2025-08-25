@@ -22,41 +22,26 @@ var urlRegexp = regexp.MustCompile(`^https?://`) // Regular expression to check 
 
 // init Register the module
 func init() {
-	caddy.RegisterModule(IPFilter{})
+	caddy.RegisterModule(&IPFilter{})
 	httpcaddyfile.RegisterHandlerDirective("ip_filter", parseCaddyfile)
 }
 
 type IPFilter struct {
-	allowedIPs  []string
-	blockedIPs  []string
-	Interval    caddy.Duration `json:"interval,omitempty"`
-	Timeout     caddy.Duration `json:"timeout,omitempty"`
-	BlockIPList string         `json:"block_ip_list,omitempty"`
-	AllowIPList string         `json:"allow_ip_list,omitempty"`
+	allowedIPs         []*net.IPNet
+	blockedIPs         []*net.IPNet
+	Interval           caddy.Duration `json:"interval,omitempty"`
+	Timeout            caddy.Duration `json:"timeout,omitempty"`
+	BlockIPList        string         `json:"block_ip_list,omitempty"`
+	AllowIPList        string         `json:"allow_ip_list,omitempty"`
+	TrustXForwardedFor bool           `json:"trust_x_forwarded_for,omitempty"`
+	TrustXRealIP       bool           `json:"trust_x_real_ip,omitempty"`
 
 	ctx    caddy.Context
 	logger *zap.Logger
 }
 
-// cleanIPList removes duplicates and empty entries from the IP list
-func cleanIPList(list []string) []string {
-	seen := make(map[string]struct{})
-	var result []string
-	for _, ip := range list {
-		ip = strings.TrimSpace(ip)
-		if ip == "" {
-			continue
-		}
-		if _, ok := seen[ip]; !ok {
-			seen[ip] = struct{}{}
-			result = append(result, ip)
-		}
-	}
-	return result
-}
-
 // CaddyModule Return information of Caddy module
-func (IPFilter) CaddyModule() caddy.ModuleInfo {
+func (*IPFilter) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
 		ID:  "http.handlers.ip_filter",
 		New: func() caddy.Module { return new(IPFilter) },
@@ -64,29 +49,31 @@ func (IPFilter) CaddyModule() caddy.ModuleInfo {
 }
 
 // Provision Implemented caddy.Provisioner
-func (ipf *IPFilter) Provision(ctx caddy.Context) error {
-	ipf.ctx = ctx
-	ipf.logger = ctx.Logger(ipf)
+func (filter *IPFilter) Provision(ctx caddy.Context) error {
+	filter.ctx = ctx
+	filter.logger = ctx.Logger(filter)
 
-	if ipf.Interval == 0 {
-		ipf.Interval = caddy.Duration(time.Hour)
+	if filter.Interval == 0 {
+		filter.Interval = caddy.Duration(time.Hour)
 	}
 
-	if err := ipf.updateLists(); err != nil {
+	if err := filter.updateLists(); err != nil {
 		return fmt.Errorf("updating IP lists: %v", err)
 	}
 
-	ticker := time.NewTicker(time.Duration(ipf.Interval))
+	ticker := time.NewTicker(time.Duration(filter.Interval))
 	go func() {
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				ipf.logger.Debug("Start updating IP lists")
-				_ = ipf.updateLists()
-				ipf.logger.Debug("Finish updating IP lists")
+				filter.logger.Debug("Start updating IP lists")
+				if err := filter.updateLists(); err != nil {
+					filter.logger.Error("Failed to update IP lists", zap.Error(err))
+				}
+				filter.logger.Debug("Finish updating IP lists")
 			case <-ctx.Done():
-				ipf.logger.Debug("IPFilter ticker exit")
+				filter.logger.Debug("IPFilter ticker exit")
 				return
 			}
 		}
@@ -96,46 +83,41 @@ func (ipf *IPFilter) Provision(ctx caddy.Context) error {
 }
 
 // Validate Implemented caddy.Validator
-func (ipf *IPFilter) Validate() error {
-	if ipf.BlockIPList == "" && ipf.AllowIPList == "" {
-		return fmt.Errorf("either block_ip_url or allow_ip_url must be specified")
+func (filter *IPFilter) Validate() error {
+	if filter.BlockIPList == "" && filter.AllowIPList == "" {
+		return fmt.Errorf("either block_ip_list_path or allow_ip_list_path must be specified")
 	}
 	return nil
 }
 
 // ServeHTTP Implemented caddyhttp.MiddlewareHandler
-func (ipf IPFilter) ServeHTTP(w http.ResponseWriter, r *http.Request,
+func (filter *IPFilter) ServeHTTP(w http.ResponseWriter, r *http.Request,
 	next caddyhttp.Handler) error {
-	// Get client IP address
-	clientIP := getRealIP(r)
+	clientIPStr := filter.getRealIP(r)
+	filter.logger.Debug("Client IP", zap.String("ip", clientIPStr))
 
-	ipf.logger.Debug("Client IP", zap.String("ip", clientIP))
-
-	ip := net.ParseIP(clientIP)
+	ip := net.ParseIP(clientIPStr)
 	if ip == nil {
 		http.Error(w, "Invalid IP address", http.StatusBadRequest)
 		return nil
 	}
 
-	// Check if it is on the block list
-	if isIPInList(ip, ipf.blockedIPs) {
-		ipf.logger.Warn("Access blocked", zap.String("ip", clientIP))
+	if isIPInList(ip, filter.blockedIPs) {
+		filter.logger.Warn("Access blocked", zap.String("ip", clientIPStr))
 		http.Error(w, "Access denied", http.StatusForbidden)
 		return nil
 	}
 
-	// Check if it is on the allow list
-	if isIPInList(ip, ipf.allowedIPs) {
-		ipf.logger.Info("Access allowed", zap.String("ip", clientIP))
-		return next.ServeHTTP(w, r) // Continue to next process
+	if isIPInList(ip, filter.allowedIPs) {
+		filter.logger.Info("Access allowed", zap.String("ip", clientIPStr))
+		return next.ServeHTTP(w, r)
 	}
 
-	// Default process
 	return next.ServeHTTP(w, r)
 }
 
 // UnmarshalCaddyfile Implemented caddyfile.Unmarshaler
-func (ipf *IPFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+func (filter *IPFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	for d.Next() {
 		for d.NextBlock(0) {
 			switch d.Val() {
@@ -147,7 +129,7 @@ func (ipf *IPFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				if err != nil {
 					return err
 				}
-				ipf.Interval = caddy.Duration(val)
+				filter.Interval = caddy.Duration(val)
 			case "timeout":
 				if !d.NextArg() {
 					return d.ArgErr()
@@ -156,15 +138,19 @@ func (ipf *IPFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				if err != nil {
 					return err
 				}
-				ipf.Timeout = caddy.Duration(val)
+				filter.Timeout = caddy.Duration(val)
 			case "block_ip_list":
-				if !d.Args(&ipf.BlockIPList) {
+				if !d.Args(&filter.BlockIPList) {
 					return d.ArgErr()
 				}
 			case "allow_ip_list":
-				if !d.Args(&ipf.AllowIPList) {
+				if !d.Args(&filter.AllowIPList) {
 					return d.ArgErr()
 				}
+			case "trust_x_forwarded_for":
+				filter.TrustXForwardedFor = true
+			case "trust_x_real_ip":
+				filter.TrustXRealIP = true
 			default:
 				return d.Errf("unrecognized subdirective '%s'", d.Val())
 			}
@@ -173,69 +159,57 @@ func (ipf *IPFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	return nil
 }
 
-// updateLists Retrieve IP and CIDR lists from API
-func (ipf *IPFilter) updateLists() error {
-	if ipf.BlockIPList != "" {
-		if isURL(ipf.BlockIPList) {
-			// If it is a URL, retrieve the list from the API
-			var err error
-			ipf.blockedIPs, err = ipf.fetch(ipf.BlockIPList)
-			if err != nil {
-				ipf.logger.Error("Failed to fetch block list", zap.Error(err))
-				return err
-			}
-		} else {
-			// If it's not a URL, it's a file path
-			data, err := os.ReadFile(ipf.BlockIPList)
-			if err != nil {
-				ipf.logger.Error("Failed to read block list", zap.Error(err))
-				return err
-			}
-
-			ipf.blockedIPs = strings.Split(string(data), "\n")
+func (filter *IPFilter) updateLists() error {
+	if filter.BlockIPList != "" {
+		list, err := filter.loadIPList(filter.BlockIPList)
+		if err != nil {
+			return fmt.Errorf("loading block IP list: %w", err)
 		}
-		ipf.blockedIPs = cleanIPList(ipf.blockedIPs)
+		filter.blockedIPs = list
 	}
 
-	if ipf.AllowIPList != "" {
-		if isURL(ipf.AllowIPList) {
-			// If it is a URL, retrieve the list from the API
-			var err error
-			ipf.allowedIPs, err = ipf.fetch(ipf.AllowIPList)
-			if err != nil {
-				ipf.logger.Error("Failed to fetch allow list", zap.Error(err))
-				return err
-			}
-		} else {
-			// If it's not a URL, it's a file path
-			data, err := os.ReadFile(ipf.AllowIPList)
-			if err != nil {
-				ipf.logger.Error("Failed to read allow list", zap.Error(err))
-				return err
-			}
-
-			ipf.allowedIPs = strings.Split(string(data), "\n")
+	if filter.AllowIPList != "" {
+		list, err := filter.loadIPList(filter.AllowIPList)
+		if err != nil {
+			return fmt.Errorf("loading allow IP list: %w", err)
 		}
-		ipf.allowedIPs = cleanIPList(ipf.allowedIPs)
+		filter.allowedIPs = list
 	}
 
 	return nil
 }
 
-// getContext
-func (ipf *IPFilter) getContext() (context.Context, context.CancelFunc) {
-	if ipf.Timeout > 0 {
-		return context.WithTimeout(ipf.ctx, time.Duration(ipf.Timeout))
+func (filter *IPFilter) loadIPList(path string) ([]*net.IPNet, error) {
+	var content string
+	if isURL(path) {
+		body, err := filter.fetch(path)
+		if err != nil {
+			return nil, err
+		}
+		content = string(body)
+	} else {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		content = string(data)
 	}
-	return context.WithCancel(ipf.ctx)
+
+	lines := strings.Split(content, "\n")
+	return parseIPList(lines), nil
 }
 
-// fetch Retrieve IP and CIDR lists from API
-func (ipf *IPFilter) fetch(api string) ([]string, error) {
-	ctx, cancel := ipf.getContext()
+func (filter *IPFilter) fetch(url string) ([]byte, error) {
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if filter.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(filter.ctx, time.Duration(filter.Timeout))
+	} else {
+		ctx, cancel = context.WithCancel(filter.ctx)
+	}
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -246,77 +220,69 @@ func (ipf *IPFilter) fetch(api string) ([]string, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	return strings.Split(string(body), "\n"), nil
+	return io.ReadAll(resp.Body)
 }
 
-// getRealIP get real IP address
-func getRealIP(r *http.Request) string {
-	// Check X-Forwarded-For
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// X-Forwarded-For can multiple IP addresses, separated by commas
-		ips := strings.Split(xff, ",")
-		if len(ips) > 0 {
-			return strings.TrimSpace(ips[0])
+func parseIPList(lines []string) []*net.IPNet {
+	seen := make(map[string]struct{})
+	var list []*net.IPNet
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if _, ok := seen[line]; ok {
+			continue
+		}
+		seen[line] = struct{}{}
+
+		if _, network, err := net.ParseCIDR(line); err == nil {
+			list = append(list, network)
+			continue
+		}
+		if ip := net.ParseIP(line); ip != nil {
+			list = append(list, &net.IPNet{IP: ip, Mask: net.CIDRMask(len(ip)*8, len(ip)*8)})
 		}
 	}
+	return list
+}
 
-	// Check X-Real-IP
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return xri
+func (filter *IPFilter) getRealIP(r *http.Request) string {
+	if filter.TrustXForwardedFor {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if ips := strings.Split(xff, ","); len(ips) > 0 {
+				return strings.TrimSpace(ips[0])
+			}
+		}
 	}
-
-	// return to RemoteAddr
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+	if filter.TrustXRealIP {
+		if xri := r.Header.Get("X-Real-IP"); xri != "" {
+			return xri
+		}
 	}
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	return ip
 }
 
-// isURL Check if the string is a URL
 func isURL(str string) bool {
-	// regex := `^(http|https)://[^\s/$.?#].[^\s]*$`
-	// re := regexp.MustCompile(regex)
 	return urlRegexp.MatchString(str)
 }
 
-// isIPInList Check if the IP is in the list
-func isIPInList(ip net.IP, list []string) bool {
-	for _, entry := range list {
-		entry = strings.TrimSpace(entry) // Remove spaces
-
-		// Try parse to IP
-		if net.ParseIP(entry) != nil {
-			if ip.Equal(net.ParseIP(entry)) {
-				return true
-			}
-		} else {
-			// Try parse to CIDR
-			_, network, err := net.ParseCIDR(entry)
-			if err != nil {
-				continue
-			}
-			if network.Contains(ip) {
-				return true
-			}
+func isIPInList(ip net.IP, list []*net.IPNet) bool {
+	for _, network := range list {
+		if network.Contains(ip) {
+			return true
 		}
 	}
 	return false
 }
 
-// parseCaddyfile parsing Caddyfile
 func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
-	var ipf IPFilter
-	err := ipf.UnmarshalCaddyfile(h.Dispenser)
-	return ipf, err
+	var filter IPFilter
+	err := filter.UnmarshalCaddyfile(h.Dispenser)
+	return &filter, err
 }
 
-// Ensure the implementation of IPFilter interface
 var (
 	_ caddy.Provisioner           = (*IPFilter)(nil)
 	_ caddy.Validator             = (*IPFilter)(nil)
